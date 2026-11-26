@@ -802,10 +802,7 @@ impl FsTree {
         let mut cur = self.root_tree.seek(apfs, &prefix, &BTreeKeyCmp::ApfsJKey)?;
         let mut out = Vec::new();
 
-        loop {
-            let Some((k, v)) = cur.next(apfs)? else {
-                break;
-            };
+        while let Some((k, v)) = cur.next(apfs)? {
             let Some(hdr) = JKey::from_bytes(&k) else {
                 continue;
             };
@@ -861,10 +858,7 @@ impl FsTree {
         let mut cur = self.root_tree.seek(apfs, &prefix, &BTreeKeyCmp::ApfsJKey)?;
         let mut out = Vec::new();
 
-        loop {
-            let Some((k, v)) = cur.next(apfs)? else {
-                break;
-            };
+        while let Some((k, v)) = cur.next(apfs)? {
             let Some(hdr) = JKey::from_bytes(&k) else {
                 continue;
             };
