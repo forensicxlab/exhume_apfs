@@ -1,12 +1,12 @@
 use clap::*;
 use clap_num::maybe_hex;
-use exhume_apfs::{APFS, apfs_kind, apfs_mode_to_string, fmt_apfs_ns_utc};
+use exhume_apfs::{
+    APFS, FileReader, FsTree, InodeVal, apfs_kind, apfs_mode_to_string, fmt_apfs_ns_utc,
+};
 use exhume_body::{BodySlice, credentials};
 use log::{LevelFilter, debug, error, info};
 use prettytable::{Table, row};
 use serde_json::{self, json};
-
-const MAX_DUMP_BYTES: u64 = 512 * 1024 * 1024;
 
 fn fmt_uuid(u: &[u8; 16]) -> String {
     format!(
@@ -112,7 +112,14 @@ fn main() {
                 .long("dump")
                 .action(ArgAction::SetTrue)
                 .requires("inode")
-                .help("If --inode is a regular file, dump raw content to stdout."),
+                .conflicts_with_all([
+                    "list_volumes",
+                    "root_inode",
+                    "dir_entry",
+                    "path",
+                    "omap_oid",
+                ])
+                .help("Dump logical file content to stdout, decoding APFS compression."),
         )
         .arg(
             Arg::new("omap_oid")
@@ -195,12 +202,18 @@ fn main() {
     });
     debug!("Created Body from '{}'", file_path);
 
-    let container_size_bytes = size_sectors * body.get_sector_size() as u64;
+    let container_size_bytes = match size_sectors.checked_mul(body.get_sector_size() as u64) {
+        Some(bytes) => bytes,
+        None => {
+            error!("APFS container size overflows byte offset range");
+            std::process::exit(1);
+        }
+    };
     let slice = match BodySlice::new(&body, offset, container_size_bytes) {
         Ok(s) => s,
         Err(e) => {
             error!("Could not create BodySlice: {}", e);
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -213,13 +226,13 @@ fn main() {
         Ok(fs) => fs,
         Err(e) => {
             error!("Could not parse APFS container: {}", e);
-            return;
+            std::process::exit(1);
         }
     };
 
     if apfs.volumes.is_empty() {
         error!("No APFS volumes found via NXSB metadata.");
-        return;
+        std::process::exit(1);
     }
 
     if list_volumes {
@@ -309,7 +322,7 @@ fn main() {
         .collect();
     if vol_candidates.is_empty() {
         error!("No volume with fs_index={}", vol_index);
-        return;
+        std::process::exit(1);
     }
     vol_candidates.sort_by_key(|v| {
         (
@@ -395,7 +408,7 @@ fn main() {
             Ok(v) => Some(v),
             Err(e) => {
                 error!("Could not open volume FSTree: {}", e);
-                return;
+                std::process::exit(1);
             }
         }
     } else {
@@ -407,6 +420,19 @@ fn main() {
     if let Some(id) = inode_q {
         match fst.as_ref().unwrap().inode_by_id(&mut apfs, id) {
             Ok(Some(inode)) => {
+                if dump_q {
+                    let Some(tree) = fst.as_ref() else {
+                        error!("APFS filesystem tree is unavailable");
+                        std::process::exit(1);
+                    };
+                    if let Err(error) =
+                        dump_inode(&mut apfs, tree, id, &inode, &mut std::io::stdout().lock())
+                    {
+                        error!("dump failed for inode_id={id}: {error}");
+                        std::process::exit(1);
+                    }
+                    return;
+                }
                 if dir_q {
                     if !is_dir_mode(inode.mode) {
                         error!("requested --dir_entry but inode {} is not a directory", id);
@@ -481,100 +507,19 @@ fn main() {
                 } else {
                     print!("{}", inode.metadata_table(id));
                 }
-
+            }
+            Ok(None) => {
+                error!("inode not found for inode_id={}", id);
                 if dump_q {
-                    if (inode.mode & 0o170000) != 0o100000 {
-                        error!(
-                            "refusing dump for inode_id={} (mode=0{:o} is not a regular file)",
-                            id, inode.mode
-                        );
-                        return;
-                    }
-                    // Read extents by inode id; fallback to private_id for layouts that key by private id.
-                    let declared_size = inode
-                        .dstream
-                        .as_ref()
-                        .map(|d| d.size)
-                        .unwrap_or(inode.uncompressed_size);
-                    let mut ext = fst
-                        .as_ref()
-                        .unwrap()
-                        .file_extents(&mut apfs, id)
-                        .unwrap_or_default();
-                    if ext.is_empty() && inode.private_id != 0 {
-                        ext = fst
-                            .as_ref()
-                            .unwrap()
-                            .file_extents(&mut apfs, inode.private_id)
-                            .unwrap_or_default();
-                    }
-                    let mut max_end = 0u64;
-                    for e in &ext {
-                        max_end = max_end.max(e.logical_addr.saturating_add(e.length_bytes));
-                    }
-                    // Size selection: prefer the declared logical size (from dstream or
-                    // uncompressed_size) because it is byte-exact.  Fall back to extent
-                    // coverage (max_end) only when no declared size is available — extent
-                    // lengths are block-aligned and would append spurious null bytes.
-                    let out_size = if declared_size > 0 && declared_size <= MAX_DUMP_BYTES {
-                        // Cap at extent coverage: cannot extract bytes beyond what is on disk.
-                        if max_end > 0 {
-                            declared_size.min(max_end)
-                        } else {
-                            declared_size
-                        }
-                    } else if max_end > 0 {
-                        max_end
-                    } else {
-                        error!(
-                            "refusing dump for inode_id={} (no extent-backed content, declared_size={})",
-                            id, declared_size
-                        );
-                        return;
-                    };
-                    if out_size > MAX_DUMP_BYTES {
-                        error!(
-                            "refusing dump for inode_id={} (size={} cap={})",
-                            id, out_size, MAX_DUMP_BYTES
-                        );
-                        return;
-                    }
-                    let out_size_usize = match usize::try_from(out_size) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            error!("dump size does not fit usize: {}", out_size);
-                            return;
-                        }
-                    };
-
-                    let mut out = vec![0u8; out_size_usize];
-                    for e in ext {
-                        let off = e.logical_addr as usize;
-                        let len = (e.length_bytes as usize).min(out.len().saturating_sub(off));
-                        if len == 0 {
-                            continue;
-                        }
-                        let bs = apfs.block_size_u64();
-                        let data = match exhume_apfs::io::read_phys(
-                            &mut apfs.body,
-                            bs,
-                            e.phys_block_num,
-                            len,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                error!("extent read failed for inode_id={}: {}", id, e);
-                                return;
-                            }
-                        };
-                        out[off..off + len].copy_from_slice(&data[..len]);
-                    }
-                    use std::io::Write;
-                    std::io::stdout().write_all(&out).ok();
+                    std::process::exit(1);
                 }
             }
-            Ok(None) => error!("inode not found for inode_id={}", id),
-            Err(e) => error!("inode lookup failed: {}", e),
+            Err(e) => {
+                error!("inode lookup failed: {}", e);
+                if dump_q {
+                    std::process::exit(1);
+                }
+            }
         }
         return;
     }
@@ -648,4 +593,20 @@ fn password_args(command: clap::Command) -> clap::Command {
                 .action(clap::ArgAction::SetTrue)
                 .help("Read the image container password from stdin; remove one trailing line ending."),
         )
+}
+
+fn dump_inode<T: std::io::Read + std::io::Seek>(
+    apfs: &mut APFS<T>,
+    tree: &FsTree,
+    inode_id: u64,
+    inode: &InodeVal,
+    output: &mut dyn std::io::Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if inode.mode & 0o170000 != 0o100000 {
+        return Err("APFS dump requires a regular file".into());
+    }
+    let mut reader = FileReader::open(apfs, tree, inode_id, inode)?;
+    output.write_all(&reader.read_all(apfs)?)?;
+    output.flush()?;
+    Ok(())
 }

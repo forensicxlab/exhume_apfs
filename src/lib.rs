@@ -8,6 +8,7 @@
 //! - [`NxSuperblock`]: The container-level superblock (NXSB).
 //! - [`ApfsVolumeSuperblock`]: The volume-level superblock (APSB).
 //! - [`FsTree`]: High-level access to the file system tree of a volume.
+//! - [`FileReader`]: Bounded logical file reads, including AppleFSCompression.
 //!
 //! # Features
 //! - NXSB parsing and volume discovery (including checkpoint resolution).
@@ -17,6 +18,9 @@
 
 mod btree;
 mod checksum;
+mod content;
+mod content_range;
+pub mod decmpfs;
 mod fstree;
 pub mod io;
 mod object;
@@ -26,6 +30,7 @@ mod volume;
 
 pub use btree::{BTree, BTreeKeyCmp};
 use byteorder::{LittleEndian, ReadBytesExt};
+pub use content::FileReader;
 pub use fstree::{
     BSD_UF_COMPRESSED, DirEntry, FileExtent, FsTree, INO_EXT_TYPE_DELTA_TREE_OID,
     INO_EXT_TYPE_DIR_STATS_KEY, INO_EXT_TYPE_DOCUMENT_ID, INO_EXT_TYPE_DSTREAM,

@@ -768,15 +768,6 @@ impl FsTree {
         Ok(None)
     }
 
-    /// Backward-compatible alias for inode lookup.
-    pub fn inode_by_file_id<T: std::io::Read + std::io::Seek>(
-        &self,
-        apfs: &mut crate::APFS<T>,
-        file_id: u64,
-    ) -> Result<Option<InodeVal>, String> {
-        self.inode_by_id(apfs, file_id)
-    }
-
     /// Resolves inode object-id from a private-id, if present.
     pub fn inode_id_by_private_id<T: std::io::Read + std::io::Seek>(
         &self,

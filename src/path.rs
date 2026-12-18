@@ -12,6 +12,21 @@ pub struct ResolvedPath {
 }
 
 impl FsTree {
+    /// Open logical content for a regular file at `path`. APFS compression is
+    /// decoded by the same reader used by the CLI and filesystem adapters.
+    /// The existing `read_file_by_path` API continues to expose raw data-fork bytes.
+    pub fn open_file_by_path<T: std::io::Read + std::io::Seek>(
+        &self,
+        apfs: &mut crate::APFS<T>,
+        path: &str,
+    ) -> Result<crate::FileReader, Box<dyn std::error::Error>> {
+        let resolved = self.resolve_path(apfs, path)?;
+        if resolved.inode.mode & 0o170000 != 0o100000 {
+            return Err("APFS logical path read requires a regular file".into());
+        }
+        crate::FileReader::open(apfs, self, resolved.inode_id, &resolved.inode)
+    }
+
     /// Resolves an absolute path using directory records and returns its inode.
     pub fn resolve_path<T: std::io::Read + std::io::Seek>(
         &self,
